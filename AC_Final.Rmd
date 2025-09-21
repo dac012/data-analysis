@@ -1,0 +1,2778 @@
+---
+title: "Práctica final AC - Grupo 1.3 PDF"
+author: "David Valera López, Frank Antonio Oldfield Montilla, Pablo Pérez Melgarejo"
+date: "2024-12-10"
+output:
+  html_document:
+    toc: true
+    toc_depth: 5
+    toc_float:
+      collapsed: true
+      smooth_scroll: true
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+library("pROC")
+library("MLmetrics")
+library("reshape2")
+library("caret")
+library("lattice")
+library("doParallel")
+library("corrplot")
+library("RANN")
+library("kernlab")
+library("gbm")
+```
+
+# 1. Análisis de Datos Exploratorio
+
+Una vez leemos el conjunto de datos es importante que comprobemos con el fichero crx.names, que todas las columnas se han leído correctamente. Al comprobarlo nos fijamos en que algunas columnas, como el carácter que tienen para indicar que falta un dato es '?', se identifican como columnas tipo character en vez de columnas numéricas. Lo primero que debemos hacer es convertir '?' en NA, y reformatar las columnas correspondientes. Además, en vez de "+" y "-" hemos hecho que los valores de la variable objetivo sean "Positivo" y "Negativo" debido a que algunos modelos no aceptaban como valores "+" y "-" ni 1 y 0 (ya que es un problema de clasificación).
+
+```{r credit}
+#Cargamos el conjunto de datos
+credit <- read.table("crx.data", header=F, sep=",", na.strings = "?")
+# Convierte automáticamente las columnas detectadas
+credit[, c(2, 3, 8, 11, 14, 15)] <- lapply(credit[, c(2, 3, 8, 11, 14, 15)], as.numeric)
+# Convertir solo las columnas de tipo carácter a factores
+credit[] <- lapply(credit, function(x) if(is.character(x)) factor(x) else x)
+
+credit$V16 <- as.factor(ifelse(credit$V16 == "+", "Positivo", "Negativo"))
+
+
+head(credit)
+
+```
+
+## 1.1. ¿Cuántos ejemplos y variables predictoras tiene el conjunto de datos? Distingue a las numéricas de las categóricas.
+
+Como podemos ver el conjunto de datos dispone de 690 ejemplos y 15 variables predictoras, a primera vista de las variables 6 son numéricas y 9 son categóricas. Pero realmente la variable 15 es el código postal de la persona correspondiente, por lo que en el fondo es categórica, esto provoca que solo 5 variables sean numéricas. De todas formas, como la variable V15 dispone de tantas clases tenemos dos opciones, tomarla como una variable numérica o ignorarla.
+
+## 1.2. Conjuntos de datos
+
+Para el conjunto de entrenamiento utilizaremos 553 filas del conjunto de datos, y para el conjunto de validación las 137 restantes.
+
+```{r credit.Datos}
+credit.trainIdx<-readRDS("credit.trainIdx.rds")
+credit.Datos.Train<-credit[credit.trainIdx,]
+credit.Datos.Test<-credit[-credit.trainIdx,]
+
+nrow(credit.Datos.Train)
+nrow(credit.Datos.Test)
+```
+
+### 1.2.1. Valores nulos en el conjunto de datos
+
+Aquí podemos observar que el conjunto de datos tiene valores nulos, además, si estos se encontrasen en distintas filas, podría hacer que perdamos bastantes datos.
+
+```{r}
+colSums(is.na(credit))
+```
+
+## 1.3. Análisis Monovariable ANALIZAR V9 CORRELACIÓN CON V16, V15 OUTLIERS, V3 POBLACIONES
+
+### 1.3.1. Para cada predictor categórico, reporta, de la mejor forma posible, la distribución de valores y coméntalo brevemente.
+
+También es importante que analicemos las ocurrencias de distintas variables en las columnas no numéricas, esto se facilita en el caso de este conjunto de datos ya que el conjunto de valores que pueden aparecer en la mayoría de las columnas son bastante reducidos:
+
+```{r}
+columnas_caracter <- credit[, sapply(credit, function(col) is.factor(col))]
+
+resultados_df <- do.call(rbind, lapply(names(columnas_caracter), function(nombre_col) {
+  col <- columnas_caracter[[nombre_col]]
+  porcent <- prop.table(table(col)) * 100
+  resultados <- data.frame(
+    Variable = nombre_col,
+    Categoria = names(table(col)),
+    Total = as.numeric(table(col)),
+    Porcentaje = as.numeric(porcent)
+  )
+  return(resultados)
+}))
+
+resultados_df
+
+
+```
+
+Algunas variables categóricas están bastante desbalanceadas, como V7 y V13, que corresponden con la etnia y el estado de ciudadanía del aplicante, en un principio esto no debería suponer un problema ya que es normal que los datos se inclinen hacia la población mas común de ese país.
+
+### 1.3.2. Para cada predictor numérico, reporta mínimo, máximo, el primer cuartil, el tercer cuartil, media y mediana. Indica si la variable sigue o no una distribución normal.
+
+Si nos fijamos en las distribuciones de las variables numéricas, el nivel de skewness es bastante alto en todas ellas, ninguna sigue una distribución normal (esto lo confirmaremos con los gráficos Q-Q más adelante), lo que es probable que afecte mas tarde al entrenamiento de los modelos, esto ya nos da una pista de cómo guiar el preprocesado. Además, podemos ver que en la variable V3 es posible que se vean reflejadas dos poblaciones medianamente distinguidas, esto lo comprobaremos mas adelante con los featureplots.
+
+```{r}
+summary(credit[, c("V2", "V3", "V8", "V11", "V14", "V15")])
+```
+
+Aquí podemos ver que V15 presenta datos muy atípicos, esto se debe a que corresponde con el salario del aplicante, y habrá algunos cuyo salario esté muy por encima de los valores típicos, será importante tratarlos durante el preprocesado.
+
+### 1.3.3. Histogramas
+
+```{r}
+variables_interes <- c("V2", "V3", "V8", "V11", "V14", "V15")
+par(mfrow=c(2, 3))  # Esto crea una cuadrícula de 2x2
+
+for (var in variables_interes) {
+  dens <- density(credit[[var]], na.rm = TRUE)
+  hist(credit[[var]], xlab = "", main = var, ylim = c(0, max(dens$y) * 1.1), probability = TRUE)
+  lines(dens)
+  rug(jitter(credit[[var]]))
+}
+```
+
+Aunque a primera vista en los histogramas podríamos pensar que las variables numéricas siguen una distribución normal desplazada hacia la izquierda, debemos observar los gráficos Q-Q plots para comprobar si esto es así.
+
+```{r}
+par(mfrow=c(2, 3))
+qqplot.data <- function (vec)
+{
+  y <- quantile(vec[!is.na(vec)], c(0.25, 0.75))
+  x <- qnorm(c(0.25, 0.75))
+  slope <- diff(y)/diff(x)
+  int <- y[1L] - slope * x[1L]
+  d <- data.frame(resids = vec)
+  ggplot(d, aes(sample = resids)) + stat_qq() + geom_abline(slope = slope,
+  intercept = int)
+}
+
+qqplot.data(credit[[2]])+ggtitle("Gráfica Q-Q para V2")
+qqplot.data(credit[[3]])+ggtitle("Gráfica Q-Q para V3")
+qqplot.data(credit[[8]])+ggtitle("Gráfica Q-Q para V8")
+qqplot.data(credit[[11]])+ggtitle("Gráfica Q-Q para V11")
+qqplot.data(credit[[14]])+ggtitle("Gráfica Q-Q para V14")
+qqplot.data(credit[[15]])+ggtitle("Gráfica Q-Q para V15")
+```
+
+Como sospechábamos, las variables numéricas no se ajustan a una distribución normal, si lo hiciesen, los puntos de los gráficos Q-Q se acercarían a la diagonal, en este caso, además de no acercarse, hay cuartiles que se hallan a la izquierda de la diagonal, y otros que se hallan a la derecha, por lo que tampoco podemos concluir que sea una distribución normal desplazada a la izquierda o a la derecha, tendremos que tener esto en cuenta durante el preprocesado, ya que algunos modelos son muy sensibles a esto.
+
+### 1.3.4. Representa las posibles relaciones de la variable de clase, de forma individual, con cada una de los predictores
+
+```{r, echo=FALSE}
+#TO-DO: Cambiar etiquetas
+par(mfrow=c(2, 4))
+columnas <- names(credit)
+otras_columnas <- columnas[columnas != "V16"]
+
+# Aplicar spineplot() con V16 y cada una de las otras columnas
+invisible(lapply(otras_columnas, function(columna) {
+  spineplot(credit[[columna]], factor(credit$V16),
+            xlab = columna, ylab = "V16"
+            )
+}))
+
+```
+
+Observando estos spineplots podemos extraer varias conclusiones:
+
+-   Las predictores mas fuertes podrían ser V9, V10 y V11.
+
+-   Es posible que haya cierta correlación entre V10 y V11.
+
+-   Hay bastantes predictores que podemos convertir en variables binarias: V1, V4, V5, V9, V10 y V12.
+
+-   Algunas variables categóricas disponen de bastantes clases, estas podríamos convertirlas en variables dummy ranked.
+
+### 1.3.5. Feature Plots
+
+```{r}
+# gráficos de densidad por clase
+escalas <- list(x=list(relation="free"), y=list(relation="free"))
+featurePlot(x=credit[, c(2, 3, 8, 11, 14, 15)],y=factor(credit[, 16]),plot="density", scales=escalas)
+
+```
+
+Al observar estos gráficos de densidad donde se distingue entre las dos clases de la variable objetivo podemos observar que V2, V14 no presentan una diferencia muy grande entre ambas clases. Además, podemos observar que en cuanto a las dos jorobas que presentaba V3, estas no corresponden a las dos clases. Además, en las otras variables que estamos analizando, aunque las jorobas sean mas altas, no podemos observar una diferencia clara entre ambas clases, y de hecho podría deberse a outliers presentes en alguna de las dos clases. Para confirar esto debemos consultar los gráficos caja con bigotes.
+
+```{r}
+
+bwplot(V16 ~ value | variable, data = melt(credit, measure.vars = c(2, 3, 8, 11, 14, 15), id.vars=16), scales = list(relation = "free"))
+
+
+```
+
+Observando estos gráficos confirmamos que aunque haya diferencia entre las distribuciones de ambas clases, estas no son disjuntas ni lo suficientemente diferentes como para poder priorizar un predictor o descartar otros.
+
+## 1.4. Análisis monovariable en profundidad
+
+### 1.4.1. V6
+
+```{r}
+spineplot(credit[["V6"]], factor(credit$V16), xlab = "V6", ylab = "V16" )
+```
+
+Esta variable representa el nivel educativo del aplicante, podemos ver en el spineplot correspondiente que pese a existir tantas clases, cada una presenta una distribución diferente entre las clases de la variable objetivo. El nivel de educación presenta una tasa de aprobado del 85% mientras que el nivel de educación "ff" presenta una tasa de aprobado de menos del 20%. A la hora de preprocesar esta variable crearemos una dummy ranked. Sería de ayuda conocer a qué nivel de educación corresponde cada clase, pero no disponemos de esta información.
+
+### 1.4.2. V9
+
+Como hemos comentado antes hay una gran diferencia entre las clases "Positivo" y "Negativo" en la variable V9. La variable V9 es un booleano que indica si el aplicante ha solicitado un crédito previamente. Como podemos ver, a los aplicantes que ya habían solicitado un crédito se les concede el préstamo en casi un 80% de las ocasiones, y a los que no, se les deniega el préstamo en más del 90% de las ocasiones.
+
+```{r}
+spineplot(credit[["V9"]], factor(credit$V16), xlab = "V9", ylab = "V16" )
+```
+
+Estudiando la correlación entre V9 y V16 podemos ver que presentan un 72% de correlación, lo cual indica que la variable V9 es un predictor muy fuerte.
+
+```{r}
+creditTodoNumerico <- credit
+
+for(nombre in names(creditTodoNumerico))
+{
+  if(class(creditTodoNumerico[[nombre]]) == "factor")
+  {
+    creditTodoNumerico[nombre] = as.numeric(creditTodoNumerico[[nombre]])
+  }
+}
+
+cor(creditTodoNumerico[, c(9, 16)])
+```
+
+### 1.4.3. V15
+
+Para poder analizar esta variable hemos obtenido el spineplot del dataframe ya normalizado, además, a la variable V15 le hemos aplicado el logaritmo para poder hacerlo más legible. Como podemos ver hay una clara correlación entre los ingresos mensuales del aplicante y si se le otorga o no el crédito. Aunque a primera vista no se haya podido observar al utilizar la función cor(), probablemente porque la dependencia no sea lineal.![](images/clipboard-618936653.png)
+
+## 1.5. Análisis Multivariable V10 y V11
+
+```{r}
+
+creditTodoNumerico <- credit.Datos.Train
+
+for(nombre in names(creditTodoNumerico))
+{
+  if(class(creditTodoNumerico[[nombre]]) == "factor")
+  {
+    creditTodoNumerico[nombre] = as.numeric(creditTodoNumerico[[nombre]])
+  }
+}
+colnames(creditTodoNumerico) = c(paste0("variable",1:16))
+corrplot::corrplot(cor(na.omit(creditTodoNumerico)))
+
+
+
+```
+
+Podemos observar que las dos variables que mas correlación pueden presentar (quitando V9 y V16) son V10 y V11.
+
+```{r}
+cor(creditTodoNumerico[, c(10, 11)])
+```
+
+Efectivamente presentan una correlación de 0,56. Al disponer de tantos predictores vamos a optar por eliminar esta variable antes de entrenar los modelos.
+
+# 2. Preprocesamiento
+
+## 2.1. Preguntas planteadas sobre el preprocesamiento
+
+### 2.1.1. ¿Hay predictores que no tengan utilidad y serían eliminables? ¿Por y en base a qué?
+
+Si, para empezar el predictor **V10** sobra debido a su correlación con el predictor V11, lo eliminamos con el objetivo de evitar sobreentrenamiento, el cual hemos detectado con algunos modelos experimentales. Además de este, los predictores **V5** y **V14** tampoco son de utilidad. El V5 indica el banco al que pertenece el aplicante, debido a que esto es un factor que no se suele tener demasiado en cuenta y a que es una variable categórica con una distribución muy desigual hemos decidido eliminarla. Y en cuanto a la V14, que representa el código postal del aplicante, la cual es una variable categórica con muchas clases, como no tenemos ninguna forma de establecer un rango con el objetivo de crear una variable dummy, es mejor prescindir de esta, ya que solo va a añadir ruido.
+
+### 2.1.2. ¿Qué predictores habría que normalizar? ¿Por qué? ¿Cuál sería la estrategia de normalización en cada caso?
+
+Los predictores que debemos normalizar son todos los numéricos. Con el análisis exploratorio hemos visto que ninguna variable numérica sigue una distribución normal, y en los modelos que vamos a utilizar se suele preferir que si lo hagan. Hemos centrado normalizado las variables utilizando el método knnImpute (también hemos probado otros como bagImpute, pero todos daban un resultado similar), y, además, al predictor V15 que indica el salario del aplicante, le hemos aplicado el logaritmo, ya que la escala era demasiado grande y había mucho hueco entre muestras.
+
+### 2.1.3. ¿Podría ser interesante transformar algún atributo o grupos de atributos en uno nuevo? ¿Por qué?
+
+Si, por comodidad para los modelos las variables categóricas que solo contienen dos clases se han convertido en variables binarias. Además, para las variables V4 y V6 se han utilizado ranked dummys.
+
+## 2.2. Preprocesado general
+
+```{r}
+credit$V1 <- ifelse(is.na(credit$V1), NA, ifelse(credit$V1 == "b", 1, 0))
+
+credit$V4 <- factor(credit$V4, levels = c("u", "l", "t", "y"), ordered = TRUE)
+credit$V4 <- as.numeric(credit$V4)
+credit$V6 <- factor(credit$V6, levels = c("c", "d", "cc", "i", "j", "k", "m", "r", "q", "w", "x", "e", "aa", "ff"), ordered = TRUE)
+credit$V6 <- as.numeric(credit$V6)
+credit$V7 <- as.numeric(credit$V7)
+credit$V9 <- ifelse(is.na(credit$V9), NA, ifelse(credit$V9 == "t", 1, 0))
+credit$V10 <- ifelse(is.na(credit$V10), NA, ifelse(credit$V10 == "t", 1, 0))
+
+credit$V10 <- ifelse(is.na(credit$V12), NA, ifelse(credit$V12 == "t", 1, 0))
+credit$V13 <- factor(credit$V13, levels = c("s", "p", "g"), ordered = TRUE)
+credit$V13 <- as.numeric(credit$V13)
+
+
+for(nombre in names(credit))
+{
+  if(nombre != "V16" && class(credit[[nombre]]) == "factor")
+  {
+    credit[nombre] = as.numeric(credit[[nombre]])
+  }
+}
+credit["V5"] <- NULL
+credit["V10"] <- NULL
+credit["V14"] <- NULL
+
+credit.Datos.Train<-credit[credit.trainIdx,]
+credit.Datos.Test<-credit[-credit.trainIdx,] #Aplicamos las mismas transformaciones al conjunto de test
+head(credit)
+```
+
+### 2.2.1. Eliminando variables con poca varianza
+
+No hay ninguna variable con poca varianza.
+
+```{r}
+nearZeroVar(credit)
+```
+
+## 2.3. Preprocesamiento 1
+
+Para el primer preprocesado hemos seguido un método mucho mas riguroso, hemos eliminado las filas que contenían tanto outliers como valores nulos.
+
+### 2.3.1. Eliminando outliers
+
+```{r}
+credit.Datos.Train.1 <- credit.Datos.Train
+filas_a_conservar <- rep(TRUE, nrow(credit.Datos.Train.1))
+invisible(for (columna in names(credit.Datos.Train.1[, c("V2", "V3", "V8", "V11", "V15")])) {
+  nombre_columna <- names(credit.Datos.Train.1)[columna]
+  columna_data <- credit.Datos.Train.1[[columna]]
+  columna_data <- columna_data[!is.na(columna_data) & !is.infinite(columna_data)]
+  Q1 <- quantile(columna_data, 0.25, na.rm=TRUE)
+  Q3 <- quantile(columna_data, 0.75, na.rm=TRUE)
+  IQR <- Q3 - Q1
+  
+  limite_inferior <- Q1 - 1.5 * IQR
+  limite_superior <- Q3 + 1.5 * IQR
+  filas_a_conservar <- filas_a_conservar & !(credit.Datos.Train.1[[columna]] < limite_inferior | credit.Datos.Train.1[[columna]] > limite_superior)
+})
+credit.Datos.Train.1 <- credit.Datos.Train.1[which(filas_a_conservar), ]
+
+head(credit.Datos.Train.1)
+```
+
+### 2.3.2. Eliminando valores nulos
+
+```{r}
+credit.Datos.Train.1 <-na.omit(credit.Datos.Train.1)
+head(credit.Datos.Train.1)
+```
+
+### 2.3.3. Normalizando la distribución, Solo queremos normalizar las variables continuas.
+
+```{r}
+Train_KnnImpute = preProcess(credit.Datos.Train.1[, c("V2", "V3", "V8", "V11", "V15")],method = c("knnImpute"))
+credit.Datos.Train.1[, c("V2", "V3", "V8", "V11", "V15")]<-predict(Train_KnnImpute,credit.Datos.Train.1[, c("V2", "V3", "V8", "V11", "V15")])
+varSalidaNueva <- c("V16")
+varsEntradaNueva <- setdiff(names(credit.Datos.Train.1), varSalidaNueva)
+
+head(credit.Datos.Train.1)
+```
+
+## 2.4. Preprocesamiento 2
+
+### 2.4.1. Sustituyendo outliers por valores máximos y mínimos
+
+```{r}
+credit.Datos.Train.2 <- credit.Datos.Train
+
+invisible(for (columna in names(credit.Datos.Train.2[, c("V2", "V3", "V8", "V11", "V15")])) {
+  nombre_columna <- names(credit.Datos.Train.2)[columna]
+  columna_data <- credit.Datos.Train.2[[columna]]
+  columna_data <- columna_data[!is.na(columna_data) & !is.infinite(columna_data)]
+  Q1 <- quantile(columna_data, 0.25, na.rm=TRUE)
+  Q3 <- quantile(columna_data, 0.75, na.rm=TRUE)
+  IQR <- Q3 - Q1
+  
+  # Determinar límites
+  limite_inferior <- Q1 - 1.5 * IQR
+  limite_superior <- Q3 + 1.5 * IQR
+  
+  credit.Datos.Train.2[[columna]][credit.Datos.Train.2[[columna]] < limite_inferior] <- limite_inferior
+  credit.Datos.Train.2[[columna]][credit.Datos.Train.2[[columna]] > limite_superior] <- limite_superior
+})
+head(credit.Datos.Train.2)
+```
+
+### 2.4.2. Sustitución mediante estudio de correlaciones
+
+Como no hay ninguna correlación suficientemente alta no podemos hacer uso de esta técnica de forma manual.
+
+```{r}
+ symnum(cor(credit[, 1:12], use="complete.obs"))
+```
+
+### 2.4.3. Eliminando filas con mas de 2 NAs
+
+```{r}
+credit.Datos.Train.2 <- credit.Datos.Train.2[rowSums(is.na(credit.Datos.Train.2)) <= 2, ]
+head(credit.Datos.Train.2)
+```
+
+### 2.4.4. Sustituyendo valores NA y normalizando
+
+Para las variables V1, V6 y V7, que originalmente eran categóricas y presentan NAs, hemos sustituído los NA por la moda, ya que hay pocos NAs. Para las demás hemos centrado y normalizado de nuevo utilizando knnImpute. Así nos aseguramos de que no quedan valores NA en el conjunto de entrenamiento.
+
+```{r, echo=FALSE}
+
+credit.Datos.Train.2$V1[is.na(credit.Datos.Train.2$V1)] <- names(sort(table(credit.Datos.Train.2$V1), decreasing = TRUE))[1]
+credit.Datos.Train.2$V6[is.na(credit.Datos.Train.2$V6)] <- names(sort(table(credit.Datos.Train.2$V6), decreasing = TRUE))[1]
+credit.Datos.Train.2$V7[is.na(credit.Datos.Train.2$V7)] <- names(sort(table(credit.Datos.Train.2$V7), decreasing = TRUE))[1]
+
+
+credit.Datos.Train.2[, "V1"] <- as.numeric(credit.Datos.Train.2[, "V1"])
+credit.Datos.Train.2[, "V6"] <- as.numeric(credit.Datos.Train.2[, "V6"])
+credit.Datos.Train.2[, "V7"] <- as.numeric(credit.Datos.Train.2[, "V7"])
+
+credit.Datos.Train.2<-predict(Train_KnnImpute,credit.Datos.Train.2)
+nuevosDatosTest <- predict(Train_KnnImpute,credit.Datos.Test)#Es importante también centrar y normalizar el conjunto de test.
+head(credit.Datos.Train.2)
+```
+
+```{r}
+creditParaV15 <- predict(Train_KnnImpute,credit)
+creditParaV15$V15 <- log(creditParaV15$V15)
+spineplot(creditParaV15[["V15"]], factor(creditParaV15$V16), xlab = "V15", ylab = "V16" )
+```
+
+# 3. Algoritmos y Modelos de Machine Learning
+
+Submuestreo -\> lo hemos considerado pero no es necesario ya que no hay un gran desbalance entre - y +
+
+```{r}
+
+# Variable de salida
+varSalidaNueva <- c("V16")
+# Variables de entrada
+varsEntradaNueva <- setdiff(names(credit), varSalidaNueva)
+
+# Indices
+set.seed(1234)
+foldIndexes1 <- createMultiFolds(
+  credit.Datos.Train.1[[varSalidaNueva]],
+  k = 10,
+  times = 3
+)
+
+foldIndexes2 <- createMultiFolds(
+  credit.Datos.Train.2[[varSalidaNueva]],
+  k = 10,
+  times = 3
+)
+
+```
+
+## 3.1. ¿Por qué has escogido estudiar este o aquel modelo frente a otros potencialmente alternativos?
+
+Para llegar a los modelos seleccionados, decidimos barajar los algoritmos **LDA** (Linear Discriminant Analysis), **GLM** (Generalized Linear Models), **RPART** (Recursive Partitioning and Regression Trees), **SVMRADIAL** (Support vector machine con kernel radial), **RF** (Random Forest), **GBM** (Stochastic Gradient Boosting) y **NNET** (Neural Networks). Por ello, en un primer momento, decidimos realizar ejecuciones, para cada uno de los algoritmos, con un tuneLength de 10 en caso de que este fuera efectivo (en algoritmos sin hiperparámetros controlados por Caret, como LDA, aunque tuneLength sea mayor que 0, no va a realizar una búsqueda de hiperparámetros), de forma que, luego, pudiéramos filtrar por resultados. Cabe destacar que, al interesarnos minimizar los falsos positivos que proporcionan los modelos, utilizamos "**ROC**" para las métricas de los algoritmos.
+
+Algunos valores interesantes para nuestro estudio son:
+
+(1) La **especificidad** (Specificity): Verdaderos_Negativos / (Verdaderos_Negativos + Falsos_Positivos). Halla la proporción de negativos correctamente clasificados; es decir, los verdaderos negativos "detectados" entre el total de negativos reales (los verdaderos negativos + aquellos negativos que hemos detectado como positivos).
+
+(2) La **sensibilidad** (Sensitivity): Verdaderos_Positivos / (Verdaderos_Positivos + Falsos_Negativos). Hace lo mismo que la especificidad pero para los positivos. Halla la proporción de verdaderos positivos detectados entre el total de positivos.
+
+(3) **PPV** o Pos Pred Value: Verdaderos_Positivos / (Verdaderos_Positivos + Falsos_Positivos). Mide la precisión para los positivos: halla la proporción de verdaderos positivos entre todos los positivos detectados (los verdaderos positivos + los falsos positivos). En nuestro caso, este es un valor a maximizar, pues queremos reducir el número de falsos positivos debido a la naturaleza de nuestros datos: un banco no querría ofrecer un préstamo a alguien a quien no desea ofrecérselo.
+
+(4) **NPV** o Neg Pred Value: Verdaderos_Negativos / (Verdaderos_Negativos + Falsos_Negativos). Es esencialmente lo mismo que el PPV, pero para los casos negativos.
+
+Estas métricas son visibles gracias a la Matriz de Confusión.
+
+## 3.2. Preparación para el entrenamiento de los modelos
+
+Submuestreo -\> lo hemos considerado pero no es necesario ya que no hay un gran desbalance entre - y +
+
+```{r}
+
+# Variable de salida
+varSalidaNueva <- c("V16")
+# Variables de entrada
+varsEntradaNueva <- setdiff(names(credit), varSalidaNueva)
+
+# Indices
+set.seed(1234)
+foldIndexes1 <- createMultiFolds(
+  credit.Datos.Train.1[[varSalidaNueva]],
+  k = 10,
+  times = 3
+)
+
+foldIndexes12 <- createMultiFolds(
+  credit.Datos.Train.2[[varSalidaNueva]],
+  k = 10,
+  times = 3
+)
+
+algoritmos <- c("lda", "glm", "rpart", "svmRadial", "rf", "gbm", "nnet")
+
+resultados_basicos_algoritmos = data.frame(Accuracy = rep(0, length(algoritmos)),
+                                           Sensibilidad = rep(0, length(algoritmos)),
+                                           Especificidad = rep(0, length(algoritmos)),
+                                           Area_Bajo_Curva = rep(0, length(algoritmos)),
+                                           row.names = algoritmos)
+```
+
+### 3.2.1. Algoritmo LDA
+
+El Linear Discriminant Analysis (Análisis Discriminante Lineal) es un modelo de clasificación supervisado que asume que las clases siguen una distribución gaussiana con medias distintas pero covarianzas iguales. Busca proyectar los datos a un espacio de menor dimensionalidad donde la separación entre clases sea máxima. Es particularmente efectivo cuando las clases son linealmente separables y las suposiciones estadísticas son válidas.
+
+Como Caret no ajusta hiperparámetros para este algoritmo, sería inútil tanto paralelizarlo como añadirle seeds al Train Control.
+
+```{r}
+
+nombreFichero <- "modelo.lda.tuneLen10.rds"
+
+if(!file.exists(nombreFichero))
+{
+    trainControl.lda = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  set.seed(1234)
+  modelo.lda.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "lda",
+                metric = "ROC",
+                trControl = trainControl.lda)
+
+  saveRDS(modelo.lda.tuneLen10, file = nombreFichero)
+}
+
+modelo.lda.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["lda", "Accuracy"] <- MLmetrics::Accuracy(
+      predict(modelo.lda.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+  )
+
+preds = predict(modelo.lda.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.lda <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+
+resultados_basicos_algoritmos["lda", "Sensibilidad"] =  matriz.lda$byClass["Sensitivity"]
+resultados_basicos_algoritmos["lda", "Especificidad"] = matriz.lda$byClass["Specificity"]
+
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["lda", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.2. Algoritmo GLM
+
+El Generalized Linear Model (modelo lineal generalizado) extiende los modelos lineales tradicionales al permitir una relación no lineal entre las variables predictoras y la respuesta a través de una función de enlace. Incluye modelos como la regresión logística (para clasificación binaria) y la regresión de Poisson (para conteos). Es versátil y ampliamente utilizado en tareas supervisadas con datos linealmente relacionados.
+
+Al igual que para LDA, Caret no ajusta hiperparámetros, por lo que podemos proceder de la misma forma.
+
+```{r}
+
+nombreFichero <- "modelo.glm.tuneLen10.rds"
+
+if(!file.exists(nombreFichero))
+{
+  trainControl.glm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  set.seed(1234)
+  modelo.glm.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "glm",
+                metric = "ROC",
+                trControl = trainControl.glm)
+  
+  saveRDS(modelo.glm.tuneLen10, nombreFichero)
+}
+
+modelo.glm.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["glm", "Accuracy"] <- MLmetrics::Accuracy(
+    predict(modelo.glm.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+  )
+  
+
+preds = predict(modelo.glm.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.glm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["glm", "Especificidad"] <- matriz.glm$byClass["Specificity"]
+resultados_basicos_algoritmos["glm", "Sensibilidad"] <- matriz.glm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["glm", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.3. Algoritmo RPART
+
+RPART construye árboles de decisión mediante la división recursiva del espacio de características en subconjuntos homogéneos. En cada nodo, selecciona el predictor y el umbral que minimizan una métrica de error (como la Gini o el error cuadrático). Es fácil de interpretar pero puede ser propenso al sobreajuste si no se podan adecuadamente los árboles.
+
+Para este algoritmo, Caret modifica el parámetro "cp" o Complexity. Podríamos paralelizar para obtener una ejecución más rápida, pero este algoritmo, al no ser muy lento, no lo precisa de igual forma que, por ejemplo, GBM o NNET. Por ello, se deja de la forma "simple".
+
+```{r}
+
+nombreFichero <- "modelo.rpart.tuneLen10.rds"
+
+if(!file.exists(nombreFichero))
+{
+  trainControl.rpart = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  set.seed(1234)
+  modelo.rpart.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rpart",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.rpart)
+  saveRDS(modelo.rpart.tuneLen10, nombreFichero)
+}
+
+modelo.rpart.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["rpart", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rpart.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rpart.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rpart <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["rpart", "Especificidad"] <- matriz.rpart$byClass["Specificity"]
+resultados_basicos_algoritmos["rpart", "Sensibilidad"] <- matriz.rpart$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["rpart", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.4. Algoritmo SVMRADIAL
+
+El SVM con kernel radial transforma los datos a un espacio de mayor dimensionalidad utilizando un kernel radial (RBF), lo que permite separar datos no linealmente separables. Busca maximizar el margen entre las clases mientras minimiza los errores de clasificación. Es potente para datos con límites de decisión no lineales, pero sensible a la selección de parámetros.
+
+En este caso, el número de hiperparámetros que Caret ajusta asciende a dos, y la lentitud del algoritmo aumenta significativamente. Por ello, se va hace uso de la paralelización usando las funciones "makeCluster()" y "registerDoParallel(). Además, para asegurarnos determinismo entre ejecuciones, se ajustarán las "seeds" a usar en el Train Control.
+
+```{r}
+
+nombreFichero <- "modelo.svm.tuneLen10.rds"
+
+if(!file.exists(nombreFichero)){
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 # 10 porque Caret fija uno de los hiperparámetros
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.svmRadial = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.svm.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "svmRadial",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.svmRadial)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.svm.tuneLen10, nombreFichero)
+}
+
+modelo.svm.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["svmRadial", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.svm.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.svm.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.svm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["svmRadial", "Especificidad"] <- matriz.svm$byClass["Specificity"]
+resultados_basicos_algoritmos["svmRadial", "Sensibilidad"] <- matriz.svm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["svmRadial", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.5. Algoritmo RF
+
+El random forest (bosque aleatorio) es un método de ensamble basado en múltiples árboles de decisión construidos con muestras aleatorias del conjunto de datos y subconjuntos aleatorios de características. Combina los resultados de los árboles para mejorar la precisión y reducir el sobreajuste. Es robusto frente a datos ruidosos y desbalanceados y maneja tanto variables numéricas como categóricas.
+
+En este caso, Caret vuelve a ajustar un único parámetro, pero es un algoritmo más costoso y, por ello, dejamos la paralelización, así como en los algoritmos restantes.
+
+```{r}
+
+nombreFichero <- "modelo.rf.tuneLen10.rds"
+
+if(!file.exists(nombreFichero)){
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 # 10 porque Caret fija uno de los hiperparámetros
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rf",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.rf)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneLen10, nombreFichero)
+}
+
+modelo.rf.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_basicos_algoritmos["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.6. Algoritmo GBM
+
+GBM es un modelo de ensamble que construye árboles de decisión secuencialmente, donde cada árbol intenta corregir los errores de los anteriores. Utiliza una función de pérdida para guiar el ajuste de los árboles y permite regularización para evitar el sobreajuste. Es muy flexible y efectivo para capturar relaciones complejas, pero puede ser más lento que otros métodos.
+
+Para GBM, el ajuste mediante tuneLength es de 2 parámetros, aunque Caret ofrece 4 para hacerlo manualmente.
+
+```{r}
+nombreFichero <- "modelo.gbm.tuneLen10.rds"
+
+if(!file.exists(nombreFichero)){
+  
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 * 10
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "gbm",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneLen10, nombreFichero)
+}
+
+modelo.gbm.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["gbm", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["gbm", "Especificidad"] <- matriz.gbm$byClass["Specificity"]
+resultados_basicos_algoritmos["gbm", "Sensibilidad"] <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["gbm", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+### 3.2.7. Algoritmo NNET
+
+Las redes neuronales son modelos inspirados en el cerebro humano, compuestos por capas de neuronas interconectadas. Cada neurona aplica una transformación no lineal a una combinación lineal de las entradas, permitiendo capturar patrones complejos en los datos. Son potentes pero pueden requerir un ajuste cuidadoso de hiperparámetros y regularización para evitar el sobreajuste.
+
+Finalmente, para NNET Caret vuelve a ofrecer 4 hiperparámetros, pero solo a ajustar 2 al indicarle tuneLength.
+
+```{r}
+
+nombreFichero <- "modelo.nnet.tuneLen10.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 * 10
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.nnet = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.nnet.tuneLen10 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "nnet",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.nnet,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.nnet.tuneLen10, nombreFichero)
+  
+}
+
+modelo.nnet.tuneLen10 <- readRDS(nombreFichero)
+
+resultados_basicos_algoritmos["nnet", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.nnet.tuneLen10, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.nnet.tuneLen10,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.nnet <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_basicos_algoritmos["nnet", "Especificidad"] <- matriz.nnet$byClass["Specificity"]
+resultados_basicos_algoritmos["nnet", "Sensibilidad"] <- matriz.nnet$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_basicos_algoritmos["nnet", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+De esta forma, obtenemos los siguientes resultados:
+
+```{r}
+resultados_basicos_algoritmos
+
+
+```
+
+Como se puede ver en el anterior Data Frame, y teniendo en cuenta que nos gustaría maximizar el área bajo la curva ROC, los algoritmos, en orden de prioridad, serían **RPART**, **NNET**, **GLM**, **GBM**, **LDA**, **RF** y **SVM Radial**. Sin embargo, finalmente, decidimos quedarnos con RPART, GBM, NNET y RF. RPART, pese a ser un algoritmo simple, nos ofrece una predicción muy buena, y los demás algoritmos tienen un número de hiperparámetros a ajustar bastante grande, por lo que el estudio puede ser más completo, y se puede mejorar más, que GLM y LDA. SVM Radial, al ofrecer una predicción mucho peor, es directamente descartado.
+
+## 3.3. Entrenamiento avanzado de modelos
+
+Para entrenar los modelos, nuestra estrategia, sin incluir Random Forest, que tuvo un estudio más completo y profundo, fue, primeramente, observar el comportamiento de los obtenidos anteriormente (usando tuneLength = 10) para luego intentar ajustar sus hiperparámetros y mejorar la predicción. Con los entrenamientos realizados por Caret, podemos intentar predecir la tendencia del modelo con aquellas combinaciones de parámetros que se estudian.
+
+Definimos el Data Frame "resultados_ajustados" para mostrar, de la misma forma que anteriormente, el Accuracy, la Especificidad, la Sensibilidad y el área bajo la curva ROC, pero en los modelos ajustados o finales de nuestro estudio para el primer preprocesado. Ídem para el segundo, pero en "resultados_ajustados_preproc2".
+
+```{r}
+algoritmos <- c("rpart", "rf", "gbm", "nnet")
+
+resultados_ajustados = data.frame(Accuracy = rep(0, length(algoritmos)),
+                                           Sensibilidad = rep(0, length(algoritmos)),
+                                           Especificidad = rep(0, length(algoritmos)),
+                                           Area_Bajo_Curva = rep(0, length(algoritmos)),
+                                           row.names = algoritmos)
+
+resultados_ajustados_preproc2 = data.frame(Accuracy = rep(0, length(algoritmos)),
+                                           Sensibilidad = rep(0, length(algoritmos)),
+                                           Especificidad = rep(0, length(algoritmos)),
+                                           Area_Bajo_Curva = rep(0, length(algoritmos)),
+                                           row.names = algoritmos)
+
+```
+
+### 3.3.1. RPART
+
+Como se puede comprobar mediante modelLookup(), RPART tiene, como hiperparámetro ofrecido por Caret para ajustar, cp (parámetro de complejidad). Este parámetro es la mejoría mínima requerida en cada nodo del modelo.
+
+```{r}
+modelLookup("rpart")
+```
+
+#### 3.3.1.1. Primer preprocesado
+
+Viendo el modelo entrenado anteriormente...
+
+```{r}
+modelo.rpart.tuneLen10
+```
+
+Vemos que, al menos en un primer momento, parece que, al aumentar cp, disminuye ROC. Podemos intentar ajustar más la predicción con este hiperparámetro. Por ejemplo, estudiando su comportamiento de 0 a 0.6 en intervalos de 0.1, observamos los siguientes resultados:
+
+```{r}
+
+nombreFichero <- "modelo.rpart.tuneGrid1.rds"
+
+if(!file.exists(nombreFichero))
+{
+  
+  trainControl.rpart = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  rpart.grid1 <- expand.grid(
+    cp = seq(0, 0.06, by = 0.01)
+  )
+  
+  set.seed(1234)
+  modelo.rpart.tuneGrid1 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rpart",
+                tuneGrid = rpart.grid1,
+                metric = "ROC",
+                trControl = trainControl.rpart)
+  saveRDS(modelo.rpart.tuneGrid1, nombreFichero)
+}
+modelo.rpart.tuneGrid1 <- readRDS(nombreFichero)
+modelo.rpart.tuneGrid1
+
+remove(nombreFichero)
+
+```
+
+Se puede ver que, en 0.02, su valor de ROC es el máximo, así que podemos reducir el intervalo.
+
+```{r}
+
+nombreFichero <- "modelo.rpart.tuneGrid2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  trainControl.rpart = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  rpart.grid2 <- expand.grid(
+    cp = seq(0.01, 0.025, by = 0.001)
+  )
+  
+  set.seed(1234)
+  modelo.rpart.tuneGrid2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rpart",
+                tuneGrid = rpart.grid2,
+                metric = "ROC",
+                trControl = trainControl.rpart)
+  saveRDS(modelo.rpart.tuneGrid2, nombreFichero)
+}
+
+modelo.rpart.tuneGrid2 <- readRDS(nombreFichero)
+modelo.rpart.tuneGrid2
+
+remove(nombreFichero)
+
+```
+
+Ahora vemos que, entre 0.014 y 0.019 el valor de ROC se mantiene constante y es, para este intervalo, el máximo. Viendo, ahora, la predicción para los datos de test...
+
+```{r}
+prediccion.rpart.tuneGrid2 <- predict(modelo.rpart.tuneGrid2, nuevosDatosTest[varsEntradaNueva])
+matriz.rpart <- confusionMatrix(prediccion.rpart.tuneGrid2, nuevosDatosTest[[varSalidaNueva]])
+
+resultados_ajustados["rpart", "Accuracy"] <- MLmetrics::Accuracy(prediccion.rpart.tuneGrid2, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["rpart", "Especificidad"] <- matriz.rpart$byClass["Specificity"]
+resultados_ajustados["rpart", "Sensibilidad"] <- matriz.rpart$byClass["Sensitivity"]
+vector_predict <- ifelse(prediccion.rpart.tuneGrid2 == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["rpart", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+```
+
+```{r}
+print(resultados_ajustados["rpart", ])
+```
+
+Y comparando con los obtenidos originalmente...
+
+```{r}
+print(resultados_basicos_algoritmos["rpart", ])
+```
+
+Vemos que la predicción (particularmente, el área bajo la curva), ha empeorado. Por ello, para RPART, la mejor opción, en este caso, sería quedarnos con el modelo hallado usando tuneLength a 10.
+
+#### 3.3.1.2. Segundo preprocesado
+
+Pasando al segundo preprocesado, vamos a realizar el mismo estudio inicial:
+
+```{r}
+
+nombreFichero <- "modelo.rpart.tuneLen10.preprocesado2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  trainControl.rpart = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE
+  )
+  
+  set.seed(1234)
+  modelo.rpart.tuneLen10.preprocesado2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "rpart",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.rpart)
+  
+  saveRDS(modelo.rpart.tuneLen10.preprocesado2, nombreFichero)
+}
+
+modelo.rpart.tuneLen10.preprocesado2 <- readRDS(nombreFichero)
+
+preds = predict(modelo.rpart.tuneLen10.preprocesado2,
+                nuevosDatosTest[varsEntradaNueva])
+
+matriz.rpart.pr2 <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+
+resultados_ajustados_preproc2["rpart", "Accuracy"] <- MLmetrics::Accuracy(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["rpart", "Especificidad"] <- matriz.rpart.pr2$byClass["Specificity"]
+resultados_ajustados_preproc2["rpart", "Sensibilidad"] <- matriz.rpart.pr2$byClass["Sensitivity"]
+
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["rpart", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+
+```
+
+Y fijándonos en los resultados obtenidos:
+
+```{r}
+resultados_ajustados_preproc2["rpart", ]
+```
+
+Vemos que el área bajo la curva ROC ha disminuido, así como el Accuracy y la Especificidad, la cual consideramos prioritaria con respecto a la Sensibilidad, que sí que ha aumentado. Por ello, para RPART, escogimos el primer preprocesado.
+
+### 3.3.2. GBM
+
+De igual forma, mediante "modelLookup()" podemos ver qué parámetros pueden ser ajustados:
+
+```{r}
+modelLookup("gbm")
+```
+
+Estos parámetros son:
+
+(1) n.trees: el número total de árboles a ajustar. Es decir, el número de iteraciones en la expansión.
+
+(2) interaction.depth: especifica la máxima profundidad de cada árbol.
+
+(3) shrinkcage: parámetro de contracción o learning rate. Básicamente, controla la velocidad de procesamiento del algoritmo: valores pequeños controlan el sobreentrenamiento pero lo hacen mucho más lento.
+
+(4) n.minobsinnode: para cada nodo terminal, el número mínimo de observaciones.
+
+#### 3.3.2.1. Preprocesado 1
+
+Volviendo a observar el modelo entrenado previamente:
+
+```{r}
+modelo.gbm.tuneLen10
+```
+
+Vemos que la distribución de los valores de ROC es más difícil de predecir. Sin embargo, al darnos Caret aquellos hiperparámetros escogidos por él, podemos intentar estudiar sus fronteras. Estos parámetros son:
+
+```{r}
+bestTune.gbm.tuneLen10 <- modelo.gbm.tuneLen10$bestTune
+bestTune.gbm.tuneLen10
+```
+
+Los cuales dan un ROC de
+
+```{r}
+resultados <- modelo.gbm.tuneLen10$results
+resultados[resultados$n.trees == bestTune.gbm.tuneLen10$n.trees &
+             resultados$interaction.depth == bestTune.gbm.tuneLen10$interaction.depth &
+             resultados$shrinkage == bestTune.gbm.tuneLen10$shrinkage &
+             resultados$n.minobsinnode == bestTune.gbm.tuneLen10$n.minobsinnode, "ROC"]
+
+remove(resultados)
+```
+
+Un primer estudio podría realizarse dando más valores posibles a los hiperparámetros. Aunque la ejecución será tediosa, obtendremos una mejor visión de qué parámetros pueden ser buenos para el ajuste.
+
+```{r}
+
+gbm.grid1 <- expand.grid(
+  n.trees = c(1, seq(10, 100, by = 10)),
+  interaction.depth = seq(1, 10, by = 1),
+  shrinkage = 0.1,
+  n.minobsinnode = seq(1, 10, by = 1)
+)
+
+head(gbm.grid1)
+
+```
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneGrid1.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid1)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid1 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid1,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid1, nombreFichero)
+}
+
+modelo.gbm.tuneGrid1 <- readRDS(nombreFichero)
+
+resultados_ajustados["gbm", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid1, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid1,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["gbm", "Especificidad"] <- matriz.gbm$byClass["Specificity"]
+resultados_ajustados["gbm", "Sensibilidad"] <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["gbm", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Viendo los resultados en el Data Frame:
+
+```{r}
+resultados_ajustados["gbm", ]
+```
+
+Y comparándolos con los originales:
+
+```{r}
+resultados_basicos_algoritmos["gbm",]
+```
+
+Vemos que el área bajo la curva ha aumentado, por lo que hemos obtenido unos mejores resultados. Los nuevos hiperparámetros son:
+
+```{r}
+bestTune.gbm.tuneGrid1 <- modelo.gbm.tuneGrid1$bestTune
+bestTune.gbm.tuneGrid1
+```
+
+Así que se podría intentar afinar un poco más, por ejemplo, estudiando valores parecidos a estos.
+
+```{r}
+
+gbm.grid2 <- expand.grid(
+  n.trees = seq(55, 65, by = 1),
+  interaction.depth = seq(1, 10, by = 1),
+  shrinkage = seq(0.09, 0.11, by = 0.01),
+  n.minobsinnode = seq(7, 9, by = 1)
+)
+
+head(gbm.grid2)
+
+```
+
+```{r}
+
+nombreFichero = "modelo.gbm.tuneGrid2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid2,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid2, nombreFichero)
+}
+
+modelo.gbm.tuneGrid2 <- readRDS(nombreFichero)  
+
+accuracy.gbm.tuneGrid2 <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+especificidad.gbm.tuneGrid2 <- matriz.gbm$byClass["Specificity"]
+sensibilidad.gbm.tuneGrid2 <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+areaBajoCurva.gbm.tuneGrid2 <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Los resultados ahora son:
+
+```{r}
+cat("Accuracy: ", accuracy.gbm.tuneGrid2, "\n")
+cat("Especificidad: ", especificidad.gbm.tuneGrid2, "\n")
+cat("Sensibilidad: ", sensibilidad.gbm.tuneGrid2, "\n")
+cat("Area_Bajo_Curva: ", areaBajoCurva.gbm.tuneGrid2, "\n")
+```
+
+Que, de nuevo, han mejorado la predicción. Por tanto, actualizamos el Data Frame.
+
+```{r}
+resultados_ajustados["gbm", "Accuracy"] <- accuracy.gbm.tuneGrid2
+resultados_ajustados["gbm", "Sensibilidad"] <- sensibilidad.gbm.tuneGrid2
+resultados_ajustados["gbm", "Especificidad"] <- especificidad.gbm.tuneGrid2
+resultados_ajustados["gbm", "Area_Bajo_Curva"] <- areaBajoCurva.gbm.tuneGrid2
+
+resultados_ajustados
+```
+
+Y los hiperparámetros tienen ahora los siguientes valores
+
+```{r}
+modelo.gbm.tuneGrid2$bestTune
+```
+
+Donde vemos que solo han variado el número de árboles y n.minobsinnode. Por tanto, podemos intentar aproximar otra vez.
+
+```{r}
+
+gbm.grid3 <- expand.grid(
+  n.trees = seq(1, 100, by = 1),
+  interaction.depth = 1,
+  shrinkage = 0.1,
+  n.minobsinnode = seq(1, 20, by = 1)
+)
+
+head(gbm.grid3)
+
+```
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneGrid3.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid3)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid3 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid3,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid3, nombreFichero)
+}
+
+modelo.gbm.tuneGrid3 <- readRDS(nombreFichero)
+
+accuracy.gbm.tuneGrid3 <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid3, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid3,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+especificidad.gbm.tuneGrid3 <- matriz.gbm$byClass["Specificity"]
+sensibilidad.gbm.tuneGrid3 <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+areaBajoCurva.gbm.tuneGrid3 <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Los resultados ahora son:
+
+```{r}
+cat("Accuracy: ", accuracy.gbm.tuneGrid3, "\n")
+cat("Especificidad: ", especificidad.gbm.tuneGrid3, "\n")
+cat("Sensibilidad: ", sensibilidad.gbm.tuneGrid3, "\n")
+cat("Area_Bajo_Curva: ", areaBajoCurva.gbm.tuneGrid3, "\n")
+```
+
+Sin embargo, ahora no aumenta el área bajo la curva. Por ello, fijamos los hiperparámetros en
+
+```{r}
+modelo.gbm.tuneGrid2$bestTune
+```
+
+#### 3.3.2.2. Preprocesado 2
+
+Para el segundo preprocesado volvemos a entrenar el modelo con tuneLenght 10 pero usando los datos credit.Datos.Train2.
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneLen10.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 * 10
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes2,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneLen10.preproc2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "gbm",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneLen10.preproc2, nombreFichero)
+}
+
+modelo.gbm.tuneLen10.preproc2 <- readRDS(nombreFichero)
+
+resultados_ajustados_preproc2["gbm", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneLen10.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneLen10.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["gbm", "Especificidad"] <- matriz.gbm$byClass["Specificity"]
+resultados_ajustados_preproc2["gbm", "Sensibilidad"] <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["gbm", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Viendo ahora el Data Frame
+
+```{r}
+resultados_ajustados_preproc2["gbm",]
+```
+
+Y comparando con lo obtenido mediante el preprocesado 1
+
+```{r}
+resultados_basicos_algoritmos["gbm",]
+```
+
+Vemos que se obtiene una mejoría. Por tanto, podemos continuar con el estudio mediante este preprocesado.
+
+Los mejores parámetros encontrados en ese entrenamiento fueron
+
+```{r}
+modelo.gbm.tuneLen10.preproc2$bestTune
+```
+
+Así que podemos hacer otra búsqueda, esta vez mediante un grid.
+
+```{r}
+gbm.grid1.preproc2 = expand.grid(
+  n.trees = c(1, seq(10, 100, by = 10)),
+  interaction.depth = 1:10,
+  shrinkage = 0.1,
+  n.minobsinnode = 1:20
+)
+
+head(gbm.grid1.preproc2)
+```
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneGrid1.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid1.preproc2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes2,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid1.preproc2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid1.preproc2,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid1.preproc2, nombreFichero)
+}
+
+modelo.gbm.tuneGrid1.preproc2 <- readRDS(nombreFichero)
+
+accuracy.gbm.tuneGrid1.preproc2 <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid1.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid1.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+especificidad.gbm.tuneGrid1.preproc2 <- matriz.gbm$byClass["Specificity"]
+sensibilidad.gbm.tuneGrid1.preproc2 <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+areaBajoCurva.gbm.tuneGrid1.preproc2 <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Ahora, las métricas nos dan los siguientes valores:
+
+```{r}
+cat("Accuracy: ", accuracy.gbm.tuneGrid1.preproc2, "\n")
+cat("Especificidad: ", especificidad.gbm.tuneGrid1.preproc2, "\n")
+cat("Sensibilidad: ", sensibilidad.gbm.tuneGrid1.preproc2, "\n")
+cat("Area_Bajo_Curva: ", areaBajoCurva.gbm.tuneGrid1.preproc2, "\n")
+```
+
+Donde vemos que el área bajo la curva ha vuelto a mejorar. Por ello, actualizamos el Data Frame.
+
+```{r}
+resultados_ajustados_preproc2["gbm", "Accuracy"] = accuracy.gbm.tuneGrid1.preproc2
+resultados_ajustados_preproc2["gbm", "Sensibilidad"] = sensibilidad.gbm.tuneGrid1.preproc2
+resultados_ajustados_preproc2["gbm", "Especificidad"] = especificidad.gbm.tuneGrid1.preproc2
+resultados_ajustados_preproc2["gbm", "Area_Bajo_Curva"] = areaBajoCurva.gbm.tuneGrid1.preproc2
+
+resultados_ajustados_preproc2["gbm",]
+```
+
+Ahora, los hiperparámetros del modelo son
+
+```{r}
+modelo.gbm.tuneGrid1.preproc2$bestTune
+```
+
+De nuevo, los únicos que han variado son n.trees y n.minobsinnode. Por tanto, podemos volver a intentar un mejor ajuste.
+
+```{r}
+gbm.grid2.preproc2 = expand.grid(
+  n.trees = seq(1, 200, by = 1),
+  interaction.depth = 2,
+  shrinkage = 0.1,
+  n.minobsinnode = 1:20
+)
+
+head(gbm.grid2.preproc2)
+```
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneGrid2.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid2.preproc2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes2,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid2.preproc2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid2.preproc2,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid2.preproc2, nombreFichero)
+}
+
+modelo.gbm.tuneGrid2.preproc2 <- readRDS(nombreFichero)
+
+
+accuracy.gbm.tuneGrid2.preproc2 <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid2.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid2.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+especificidad.gbm.tuneGrid2.preproc2 <- matriz.gbm$byClass["Specificity"]
+sensibilidad.gbm.tuneGrid2.preproc2 <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+areaBajoCurva.gbm.tuneGrid2.preproc2 <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Ahora, las métricas nos dan los siguientes valores:
+
+```{r}
+cat("Accuracy: ", accuracy.gbm.tuneGrid2.preproc2, "\n")
+cat("Especificidad: ", especificidad.gbm.tuneGrid2.preproc2, "\n")
+cat("Sensibilidad: ", sensibilidad.gbm.tuneGrid2.preproc2, "\n")
+cat("Area_Bajo_Curva: ", areaBajoCurva.gbm.tuneGrid2.preproc2, "\n")
+```
+
+Comparándola con las que teníamos:
+
+```{r}
+resultados_ajustados_preproc2["gbm",]
+```
+
+Vemos que, de nuevo, han mejorado, por lo que se actualiza el Data Frame:
+
+```{r}
+resultados_ajustados_preproc2["gbm", "Accuracy"] = accuracy.gbm.tuneGrid2.preproc2
+resultados_ajustados_preproc2["gbm", "Sensibilidad"] = sensibilidad.gbm.tuneGrid2.preproc2
+resultados_ajustados_preproc2["gbm", "Especificidad"] = especificidad.gbm.tuneGrid2.preproc2
+resultados_ajustados_preproc2["gbm", "Area_Bajo_Curva"] = areaBajoCurva.gbm.tuneGrid2.preproc2
+
+resultados_ajustados_preproc2["gbm",]
+```
+
+Ahora, los hiperparámetros son
+
+```{r}
+modelo.gbm.tuneGrid2.preproc2$bestTune
+```
+
+Se puede ver que el único hiperparámetro que ha variado ha sido "n.trees". Así que, ahora, podemos fijar "interaction.depth", "shrinkage" y "n.minobsinnode".
+
+```{r}
+gbm.grid3.preproc2 = expand.grid(
+  n.trees = seq(1, 1000, by = 1),
+  interaction.depth = 2,
+  shrinkage = 0.1,
+  n.minobsinnode = 14
+)
+
+head(gbm.grid3.preproc2)
+```
+
+```{r}
+
+nombreFichero <- "modelo.gbm.tuneGrid3.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(gbm.grid3.preproc2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.gbm = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes2,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.gbm.tuneGrid3.preproc2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "gbm",
+                tuneGrid = gbm.grid3.preproc2,
+                metric = "ROC",
+                trControl = trainControl.gbm,
+                verbose = FALSE)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.gbm.tuneGrid3.preproc2, nombreFichero)
+}
+
+modelo.gbm.tuneGrid3.preproc2 <- readRDS(nombreFichero)
+
+
+accuracy.gbm.tuneGrid3.preproc2 <- MLmetrics::Accuracy(
+  predict(modelo.gbm.tuneGrid3.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.gbm.tuneGrid3.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.gbm <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+especificidad.gbm.tuneGrid3.preproc2 <- matriz.gbm$byClass["Specificity"]
+sensibilidad.gbm.tuneGrid3.preproc2 <- matriz.gbm$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+areaBajoCurva.gbm.tuneGrid3.preproc2 <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+De nuevo, viendo los resultados de las métricas:
+
+```{r}
+cat("Accuracy: ", accuracy.gbm.tuneGrid3.preproc2, "\n")
+cat("Especificidad: ", especificidad.gbm.tuneGrid3.preproc2, "\n")
+cat("Sensibilidad: ", sensibilidad.gbm.tuneGrid3.preproc2, "\n")
+cat("Area_Bajo_Curva: ", areaBajoCurva.gbm.tuneGrid3.preproc2, "\n")
+```
+
+Sin embargo, ahora no hay una mejoría, por lo que nos quedamos, para el preprocesado 2, con los parámetros
+
+```{r}
+modelo.gbm.tuneGrid2.preproc2$bestTune
+```
+
+Comparando los resultados obtenidos en los dos preprocesados:
+
+```{r}
+resultados_ajustados["gbm", ]
+```
+
+```{r}
+resultados_ajustados_preproc2["gbm", ]
+```
+
+Observamos que, para el preprocesado 1, hay un mejor comportamiento, por lo que nos quedaremos con ese.
+
+### 3.3.3. NNET
+
+Caret ofrece, para NNET, dos parámetros:
+
+```{r}
+modelLookup("nnet")
+```
+
+Estos parámetros son:
+
+(1) size: el número de unidades de la capa más interna que la propia red neuronal debe utilizar por defecto.
+
+(2) decay: se usa para controlar el sobreajuste o sobreentrenamiento.
+
+#### 3.3.3.1. Primer preprocesado
+
+Viendo los datos obtenidos originalmente:
+
+```{r}
+modelo.nnet.tuneLen10
+```
+
+Se puede ver que, en general, al aumentar el tamaño (size), disminuye ROC. Particularmente, se observa que, con size = 1, se obtienen los mejores valores de ROC. Por ello, una primera aproximación puede pasar por fijar dicho parámetro. Además, con decay entre 0.04 y 0.1, parece que se maximiza ROC, así que acotamos el intervalo.
+
+```{r}
+nnet.grid1 <- expand.grid(
+  size = 1,
+  decay = seq(0.04, 0.1, by = 0.0001)
+)
+
+head(nnet.grid1)
+```
+
+```{r}
+
+nombreFichero <- "modelo.nnet.tuneGrid1.rds"
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(nnet.grid1)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.nnet = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.nnet.tuneGrid1 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "nnet",
+                tuneGrid = nnet.grid1,
+                metric = "ROC",
+                trControl = trainControl.nnet,
+                verbose = FALSE)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.nnet.tuneGrid1, nombreFichero)
+}
+
+modelo.nnet.tuneGrid1 <- readRDS(nombreFichero)
+
+resultados_ajustados["nnet", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.nnet.tuneGrid1, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.nnet.tuneGrid1,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.nnet <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["nnet", "Especificidad"] <- matriz.nnet$byClass["Specificity"]
+resultados_ajustados["nnet", "Sensibilidad"] <- matriz.nnet$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["nnet", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+
+```
+
+Viendo los resultados obtenidos:
+
+```{r}
+resultados_ajustados["nnet", ]
+```
+
+Y comparándolos con los originales:
+
+```{r}
+resultados_basicos_algoritmos["nnet",]
+```
+
+Vemos que el área bajo la curva no ha mejorado. Aunque la especificidad sí, decidimos quedarnos con los hiperparámetros inferidos por Caret.
+
+#### 3.3.3.2. Preprocesado 2
+
+Volviendo a ejecutar train, esta vez con el preprocesado dos:
+
+```{r}
+
+nombreFichero <- "modelo.nnet.tuneLen10.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 * 10
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.nnet = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes2,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.nnet.tuneLen10.preproc2 <- train(credit.Datos.Train.2[varsEntradaNueva],
+                credit.Datos.Train.2[[varSalidaNueva]],
+                method = "nnet",
+                tuneLength = 10,
+                metric = "ROC",
+                trControl = trainControl.nnet,
+                verbose = FALSE)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.nnet.tuneLen10.preproc2, nombreFichero)
+}
+
+modelo.nnet.tuneLen10.preproc2 <- readRDS(nombreFichero)
+
+resultados_ajustados_preproc2["nnet", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.nnet.tuneLen10.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.nnet.tuneLen10.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.nnet <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["nnet", "Especificidad"] <- matriz.nnet$byClass["Specificity"]
+resultados_ajustados_preproc2["nnet", "Sensibilidad"] <- matriz.nnet$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["nnet", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+resultados_ajustados_preproc2["nnet", ]
+```
+
+```{r}
+resultados_basicos_algoritmos["nnet", ]
+```
+
+Vemos que, con el segundo preprocesado, disminuye un poco el área bajo la curva. Sin embargo, la especificidad aumenta, algo que es interesante en nuestro caso. Aun así, decidimos quedarnos con el modelo que usa el primer preprocesado.
+
+### 3.3.4. RF
+
+Caret ofrece, para RF, tan solo un parámetro:
+
+```{r}
+modelLookup("rf")
+```
+
+Este parámetro controla cuántos predictores se consideran en cada divisón del árbol.
+
+#### 3.3.4.1. Primer preprocesado
+
+Vamos a observar los datos que se obtuvieron inicialmente:
+
+```{r}
+modelo.rf.tuneLen10
+```
+
+Vemos que los resultados obtenidos son más o menos estables para ROC, pero se nota una diferencia bastante extrema entre la sensibilidad y la especificidad, manteniendo la primera unos valores bastante bueno, a diferencia de la segunda (que es precisamente la que más nos interesa).
+
+```{r}
+modelo.rf.tuneLen10$bestTune
+```
+
+Observamos que el mejor mtry nos lo da para un valor de 2. Haciendo un vistazo rápido a los datos también vemos que, aunque este es el valor que nos consigue un mejor ROC, también nos da la peor especificidad, y que parece que conforme este valor se va haciendo más grande va mejorando poco a poco, por lo que, viendo que ROC no varía gran cosa, es interesante probar con valores de mtry más grandes.
+
+```{r}
+rf.grid1 <- expand.grid(
+  mtry = c(1:50)
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid1.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid1)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid1 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rf",
+                tuneGrid = rf.grid1,
+                metric = "ROC",
+                trControl = trainControl.rf,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid1, nombreFichero)
+}
+
+modelo.rf.tuneGrid1 <- readRDS(nombreFichero)
+
+resultados_ajustados["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid1, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid1,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+modelo.rf.tuneGrid1
+```
+
+```{r}
+modelo.rf.tuneGrid1$bestTune
+```
+
+Observamos que el 1 es ahora el mejor valor para ROC, pero evidentemente no lo usaremos porque los valores que da en especificidad son absurdamente bajos.
+
+Viendo que los valores del 1 al 6 nos dan tantos errores, vamos a quitárlos de la búsqueda, también vamos a cortar un poco por arriba ya que ni ROC ni la especificidad cambia demasiado con valores altos.
+
+```{r}
+rf.grid2 <- expand.grid(
+  mtry = c(7:30)
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                credit.Datos.Train.1[[varSalidaNueva]],
+                method = "rf",
+                tuneGrid = rf.grid2,
+                metric = "ROC",
+                trControl = trainControl.rf,
+                verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid2, nombreFichero)
+}
+
+modelo.rf.tuneGrid2 <- readRDS(nombreFichero)
+
+resultados_ajustados["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+modelo.rf.tuneGrid2$bestTune
+```
+
+```{r}
+modelo.rf.tuneGrid2
+```
+
+Ahora mismo nuestros resultados serían los siguientes al probar el modelo con el conjunto de test:
+
+```{r}
+resultados_ajustados["rf", ]
+```
+
+Vemos que la especificidad ha mejorado mucho (de hecho en el conjunto de set sale incluso mejor que la sensibilidad).
+
+Dado que Caret solo nos deja jugar con un parámetro, hemos optado por desarrollar una versión del algoritmo que sí nos permita acceder a algún que otro parámetro más: **RFNew.**
+
+```{r}
+RFNew <- list(
+  type = "Classification",
+  library = "randomForest",
+  loop = NULL,
+  parameters = data.frame(
+    parameter = c("mtry", "ntree", "nodesize"),
+    class = rep("numeric", 3),
+    label = c("mtry", "ntree", "nodesize")
+  ),
+  grid = function(x, y, len = NULL, search = "grid") { NULL },
+  fit = function(x, y, wts, param, lev, last, weights, classProbs, ...) {
+    require(randomForest)
+    mod <- randomForest(
+      x = x,
+      y = y,
+      mtry = param$mtry,
+      ntree = param$ntree,
+      nodesize = param$nodesize,
+      ...
+    )
+    mod$classes <- lev
+    mod
+  },
+  predict = function(modelFit, newdata, preProc = NULL, submodels = NULL)
+    predict(modelFit, newdata),
+  prob = function(modelFit, newdata, preProc = NULL, submodels = NULL)
+    predict(modelFit, newdata, type = "prob"),
+  sort = function(x) x[order(x[, 1]),],
+  levels = function(x) x$classes,
+  label = "Random Forest with mtry, ntree, and nodesize"
+)
+```
+
+Esta nueva versión está definida en el anterior bloque de código y nos permite jugar con dos parámetros extra:
+
+1.  ntree: Controla el número de árboles que se ejecutarán en el modelo.
+2.  nodesize: Determina el número mínimo de observaciones requeridas en un nodo terminal (hoja) de un árbol.
+
+Hemos elegido estos dos parámetros extras porque son lo que más pueden influir en el resultado del algoritmo.
+
+Vamos a mantener constante el valor de mtry, ya que parece prometedor. Como el valor de ntree por defecto es 500, vamos a probar números cercanos. Nodesize suele tomar valores pequeños.
+
+```{r}
+rf.grid3 <- expand.grid(
+  mtry = 23,
+  ntree = c(400,450,500,550,600),
+  nodesize = 1:5
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid3.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid3)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid3 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                               credit.Datos.Train.1[[varSalidaNueva]],
+                               method = RFNew,
+                               tuneGrid = rf.grid3,
+                               metric = "ROC",
+                               trControl = trainControl.rf,
+                               verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid3, nombreFichero)
+}
+
+modelo.rf.tuneGrid3 <- readRDS(nombreFichero)
+
+resultados_ajustados["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid3, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid3,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+Vemos que la mejor combinación de valores que encuentra es la siguiente:
+
+```{r}
+modelo.rf.tuneGrid3$bestTune
+```
+
+```{r}
+resultados <- modelo.rf.tuneGrid3$results
+resultados[resultados$mtry == modelo.rf.tuneGrid3$bestTune$mtry &
+           resultados$ntree == modelo.rf.tuneGrid3$bestTune$ntree &
+           resultados$nodesize == modelo.rf.tuneGrid3$bestTune$nodesize, "ROC"]
+
+remove(resultados)
+```
+
+No es un ROC impresionante, pero es globalmente mejor a lo que habíamos conseguido anteriormente, por lo que podemos ver que probar con parámetros ocultos ha merecido la pena.
+
+```{r}
+resultados <- modelo.rf.tuneGrid3$results
+resultados[resultados$mtry == modelo.rf.tuneGrid3$bestTune$mtry &
+           resultados$ntree == modelo.rf.tuneGrid3$bestTune$ntree &
+           resultados$nodesize == modelo.rf.tuneGrid3$bestTune$nodesize, "Spec"]
+
+remove(resultados)
+```
+
+Vemos que la especificidad también mejora respecto al modelo anterior, que es el valor que nos importa. Vamos a ver qué tal se comporta con el conjunto de entrenamiento.
+
+```{r}
+resultados_ajustados["rf", ]
+```
+
+Vemos que no muy bien, vamos a probar con aumentar el rango de valores.
+
+```{r}
+rf.grid4 <- expand.grid(
+  mtry = 23,
+  ntree = seq(50,1000,by=50),
+  nodesize = 1:5
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid4.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid4)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid4 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                               credit.Datos.Train.1[[varSalidaNueva]],
+                               method = RFNew,
+                               tuneGrid = rf.grid4,
+                               metric = "ROC",
+                               trControl = trainControl.rf,
+                               verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid4, nombreFichero)
+}
+
+modelo.rf.tuneGrid4 <- readRDS(nombreFichero)
+
+resultados_ajustados["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid4, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid4,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+resultados_ajustados["rf", ]
+```
+
+```{r}
+modelo.rf.tuneGrid4$bestTune
+```
+
+Vemos que tampoco aumenta gran cosa, sí que mejora el área bajo la curva pero no conseguimos un valor de accuracy que se ajuste a lo que buscamos (al menos 0.85).
+
+#### 3.3.4.2. Preprocesado 2
+
+Esta vez, vamos a probar a usar el segundo preprocesado para ver si conseguimos mejores o peores resultados. En un principio, vamos a usar los mejores hiper-parámetros encontrados hasta ahora.
+
+```{r}
+rf.grid1.preproc2 <- expand.grid(
+  mtry = 23,
+  ntree = 950,
+  nodesize = 4
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid1.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid1.preproc2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid1.preproc2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                               credit.Datos.Train.1[[varSalidaNueva]],
+                               method = RFNew,
+                               tuneGrid = rf.grid1.preproc2,
+                               metric = "ROC",
+                               trControl = trainControl.rf,
+                               verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid1.preproc2, nombreFichero)
+}
+
+modelo.rf.tuneGrid1.preproc2 <- readRDS(nombreFichero)
+
+resultados_ajustados_preproc2["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid1.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid1.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados_preproc2["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+resultados_ajustados_preproc2["rf",]
+```
+
+Podemos ver que salen incluso peor los resultados, vamos a probar a explorar un poco más el rango de hiper-parámetros.
+
+```{r}
+rf.grid2.preproc2 <- expand.grid(
+  mtry = 1:5,
+  ntree = seq(300,700,by=50),
+  nodesize = 1:5
+)
+```
+
+```{r}
+nombreFichero <- "modelo.rf.tuneGrid2.preproc2.rds"
+
+if(!file.exists(nombreFichero))
+{
+  # Vector de semillas}
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- nrow(rf.grid2.preproc2)
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneGrid2.preproc2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                               credit.Datos.Train.1[[varSalidaNueva]],
+                               method = RFNew,
+                               tuneGrid = rf.grid2.preproc2,
+                               metric = "ROC",
+                               trControl = trainControl.rf,
+                               verbose = FALSE)
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneGrid2.preproc2, nombreFichero)
+}
+
+modelo.rf.tuneGrid2.preproc2 <- readRDS(nombreFichero)
+
+resultados_ajustados_preproc2["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneGrid2.preproc2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneGrid2.preproc2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados_preproc2["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+resultados_ajustados_preproc2["rf",]
+```
+
+La situación no mejora tampoco de esta forma, como último intento vamos a probar un modelo que use tuneLength en vez de tuneGrid.
+
+```{r}
+nombreFichero <- "modelo.rf.tuneLen10.2.rds"
+
+if(!file.exists(nombreFichero)){
+  # Vector de semillas
+  seedsLength <- 10 * 3
+  seeds <- vector(mode = "list", length = seedsLength)
+  
+  combHParam <- 10 # 10 porque Caret fija uno de los hiperparámetros
+  
+  set.seed(1234)
+  for(i in seq(1:seedsLength)) seeds[[i]] = sample.int(1000 + combHParam, combHParam)
+  seeds[[seedsLength + 1]] = sample.int(1000, 1)
+  
+  trainControl.rf = trainControl(
+    method = "repeatedcv", # Crosvalidación
+    number = 10,
+    repeats = 3,
+    index = foldIndexes1,
+    summaryFunction = twoClassSummary,
+    classProbs = TRUE,
+    verboseIter = FALSE,
+    seeds = seeds
+  )
+  
+  cl <- makeCluster(detectCores() - 1)
+  registerDoParallel()
+  
+  set.seed(1234)
+  modelo.rf.tuneLen10.2 <- train(credit.Datos.Train.1[varsEntradaNueva],
+                               credit.Datos.Train.1[[varSalidaNueva]],
+                               method = "rf",
+                               tuneLength = 10,
+                               metric = "ROC",
+                               trControl = trainControl.rf)
+  
+  stopImplicitCluster()
+  stopCluster(cl)
+  registerDoSEQ()
+  
+  saveRDS(modelo.rf.tuneLen10.2, nombreFichero)
+}
+
+modelo.rf.tuneLen10.2 <- readRDS(nombreFichero)
+
+resultados_ajustados_preproc2["rf", "Accuracy"] <- MLmetrics::Accuracy(
+  predict(modelo.rf.tuneLen10.2, nuevosDatosTest[varsEntradaNueva]), nuevosDatosTest[[varSalidaNueva]]
+)
+preds = predict(modelo.rf.tuneLen10.2,
+                nuevosDatosTest[varsEntradaNueva])
+matriz.rf <- confusionMatrix(preds, nuevosDatosTest[[varSalidaNueva]])
+resultados_ajustados_preproc2["rf", "Especificidad"] <- matriz.rf$byClass["Specificity"]
+resultados_ajustados_preproc2["rf", "Sensibilidad"] <- matriz.rf$byClass["Sensitivity"]
+vector_predict <- ifelse(preds == "Positivo", 1, 0)
+vector_real <- ifelse(nuevosDatosTest$V16 == "Positivo", 1, 0)
+roc_curve <- roc(vector_predict, vector_real)
+plot(roc_curve, main = "Curva ROC", col = "blue", lwd = 2)
+resultados_ajustados_preproc2["rf", "Area_Bajo_Curva"] <- as.numeric(auc(vector_predict, vector_real))
+
+remove(nombreFichero)
+```
+
+```{r}
+resultados_ajustados_preproc2["rf",]
+```
+
+Tampoco se consigue algo de esta forma, está claro que el segundo preprocesado se queda atrás en todos los sentidos al compararlo con el primero, por lo que nos quedaremos con ese.
+
+## 3.4. Comparación del rendimiento de los modelos y elección del modelo final
+
+```{r}
+resultados_ajustados
+resultados_ajustados_preproc2
+```
+
+Se puede observar claramente como con el primer preprocesado los modelos funcionan mejor. La única característica en la que mejora el segundo preprocesado es en la sensibilidad, que es la que menos nos importa.
+
+Debido a que los modelos no distan demasiado entre ellos, vamos a seguir el siguiente criterio para decantarnos definitivamente por uno:
+
+**Redimiento del modelo = Accuracy \* 0.5 + Especificidad \* 0.3 + Sensibilidad \* 0.2**
+
+Le damos más importancia a la especificidad que a la sensibilidad por el contexto del problema, como ya se explicó anteriormente.
+
+```{r, echo=FALSE}
+rendimiento.rpart.1 = resultados_ajustados["rpart", "Accuracy"]*0.5 + resultados_ajustados["rpart", "Especificidad"]*0.3 + resultados_ajustados["rpart", "Sensibilidad"]*0.2
+rendimiento.rf.1 = resultados_ajustados["rf", "Accuracy"]*0.5 + resultados_ajustados["rf", "Especificidad"]*0.3 + resultados_ajustados["rf", "Sensibilidad"]*0.2
+rendimiento.gbm.1 = resultados_ajustados["gbm", "Accuracy"]*0.5 + resultados_ajustados["gbm", "Especificidad"]*0.3 + resultados_ajustados["gbm", "Sensibilidad"]*0.2
+rendimiento.nnet.1 = resultados_ajustados["nnet", "Accuracy"]*0.5 + resultados_ajustados["nnet", "Especificidad"]*0.3 + resultados_ajustados["nnet", "Sensibilidad"]*0.2
+
+rendimiento.rpart.2 = resultados_ajustados_preproc2["rpart", "Accuracy"]*0.5 + resultados_ajustados_preproc2["rpart", "Especificidad"]*0.3 + resultados_ajustados_preproc2["rpart", "Sensibilidad"]*0.2
+rendimiento.rf.2 = resultados_ajustados_preproc2["rf", "Accuracy"]*0.5 + resultados_ajustados_preproc2["rf", "Especificidad"]*0.3 + resultados_ajustados_preproc2["rf", "Sensibilidad"]*0.2
+rendimiento.gbm.2 = resultados_ajustados_preproc2["gbm", "Accuracy"]*0.5 + resultados_ajustados_preproc2["gbm", "Especificidad"]*0.3 + resultados_ajustados_preproc2["gbm", "Sensibilidad"]*0.2
+rendimiento.nnet.2 = resultados_ajustados_preproc2["nnet", "Accuracy"]*0.5 + resultados_ajustados_preproc2["nnet", "Especificidad"]*0.3 + resultados_ajustados_preproc2["nnet", "Sensibilidad"]*0.2
+cat("PRIMER PREPROCESADO:\nRendimiento rpart: ", rendimiento.rpart.1, "\nRendimiento rf: ", rendimiento.rf.1, "\nRendimiento gbm: ", rendimiento.gbm.1, "\nRendimiento nnet: ", rendimiento.nnet.1, "\nSEGUNDO PREPROCESADO:\nRendimiento rpart: ", rendimiento.rpart.2, "\nRendimiento rf: ", rendimiento.rf.2, "\nRendimiento gbm: ", rendimiento.gbm.2, "\nRendimiento nnet: ", rendimiento.nnet.2, "\n")
+```
+
+Una vez sacadas estas métricas nos quedamos definitivamente con el modelo que usa rpart con el primer preprocesado. es decir, **modelo.rpart.tuneGrid2**.
